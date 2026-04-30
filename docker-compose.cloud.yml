@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hermes_cloud
+      POSTGRES_PASSWORD: hermes_cloud
+      POSTGRES_DB: hermes_cloud
+    ports:
+      - "5432:5432"
+    volumes:
+      - hermes_cloud_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hermes_cloud -d hermes_cloud"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  cloud-api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CLOUD_API_DATABASE_URL: postgresql+psycopg://hermes_cloud:hermes_cloud@postgres:5432/hermes_cloud
+      CLOUD_API_JWT_PRIVATE_KEY: ${CLOUD_API_JWT_PRIVATE_KEY}
+      CLOUD_API_JWT_PUBLIC_KEY: ${CLOUD_API_JWT_PUBLIC_KEY}
+      CLOUD_API_KEY_ENCRYPTION_SECRET: ${CLOUD_API_KEY_ENCRYPTION_SECRET}
+    command: ["python", "-m", "cloud_api", "--host", "0.0.0.0", "--port", "8787"]
+    ports:
+      - "8787:8787"
+
+volumes:
+  hermes_cloud_postgres:

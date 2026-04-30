@@ -1,6 +1,9 @@
+from pathlib import Path
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from cloud_api.__main__ import build_arg_parser
 from cloud_api.app import create_cloud_api_app
 from cloud_api.config import CloudAPISettings
 
@@ -39,3 +42,18 @@ def test_health_route_uses_database_session(cloud_client):
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok", "service": "hermes-cloud-api"}
+
+
+def test_cloud_api_entrypoint_parser_defaults():
+    args = build_arg_parser().parse_args([])
+
+    assert args.host == "127.0.0.1"
+    assert args.port == 8787
+
+
+def test_cloud_docker_compose_declares_postgres_service():
+    text = Path("docker-compose.cloud.yml").read_text(encoding="utf-8")
+
+    assert "postgres:" in text
+    assert "CLOUD_API_DATABASE_URL" in text
+    assert "5432" in text
