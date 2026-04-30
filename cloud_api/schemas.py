@@ -67,3 +67,16 @@ class ApiKeyCreateRequest(BaseModel):
     provider: str
     label: str
     plaintext: str
+
+
+class PackageCreateRequest(BaseModel):
+    package_type: Literal["skill", "agent"]
+    name: str
+    publisher: str
+
+
+class VersionCreateRequest(BaseModel):
+    version: str
+    manifest: dict[str, Any]
+    checksum: str
+    signature: str
