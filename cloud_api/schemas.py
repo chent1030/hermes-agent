@@ -50,3 +50,20 @@ class AuthResponse(BaseModel):
 
 class MembersResponse(BaseModel):
     members: list[dict[str, Any]]
+
+
+class ModelEntitlementRequest(BaseModel):
+    provider: str
+    model: str
+    enabled: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelEntitlementsResponse(BaseModel):
+    models: list[dict[str, Any]]
+
+
+class ApiKeyCreateRequest(BaseModel):
+    provider: str
+    label: str
+    plaintext: str
