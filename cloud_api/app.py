@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from cloud_api.config import CloudAPISettings
 from cloud_api.database import create_session_factory
-from cloud_api.routers import auth, entitlements, marketplace, tenants
+from cloud_api.routers import auth, entitlements, marketplace, sync, tenants
 
 
 def create_cloud_api_app(
@@ -23,6 +23,7 @@ def create_cloud_api_app(
     app.include_router(auth.router)
     app.include_router(entitlements.router)
     app.include_router(marketplace.router)
+    app.include_router(sync.router)
     app.include_router(tenants.router)
 
     @app.get("/health")
