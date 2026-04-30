@@ -334,6 +334,7 @@ _CATEGORY_MERGE: Dict[str, str] = {
     "cron": "agent",
     "network": "agent",
     "checkpoints": "agent",
+    "prompt_caching": "agent",
     "approvals": "security",
     "human_delay": "display",
     "dashboard": "display",
@@ -2111,6 +2112,10 @@ class SkillToggle(BaseModel):
     enabled: bool
 
 
+class SyncApplySkillsRequest(BaseModel):
+    dry_run: bool = True
+
+
 @app.get("/api/skills")
 async def get_skills():
     from tools.skills_tool import _find_all_skills
@@ -2134,6 +2139,27 @@ async def toggle_skill(body: SkillToggle):
         disabled.add(body.name)
     save_disabled_skills(config, disabled)
     return {"ok": True, "name": body.name, "enabled": body.enabled}
+
+
+@app.get("/api/sync/models")
+async def get_sync_models():
+    from local_api.app import _get_sync_models
+
+    return _get_sync_models()
+
+
+@app.post("/api/sync/apply-skills")
+async def apply_sync_skills(body: SyncApplySkillsRequest):
+    from local_api.app import _apply_sync_skills
+
+    return _apply_sync_skills({"dry_run": body.dry_run})
+
+
+@app.post("/api/sync/apply-config")
+async def apply_sync_config():
+    from local_api.app import _apply_sync_config
+
+    return _apply_sync_config()
 
 
 @app.get("/api/tools/toolsets")

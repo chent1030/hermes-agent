@@ -16,13 +16,14 @@ import {
   Filter,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import type { SkillInfo, ToolsetInfo } from "@/lib/api";
+import type { SkillInfo, SyncApplySkillsResponse, ToolsetInfo } from "@/lib/api";
 import { useToast } from "@/hooks/useToast";
 import { Toast } from "@/components/Toast";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
 import { usePageHeader } from "@/contexts/usePageHeader";
 
@@ -92,6 +93,9 @@ export default function SkillsPage() {
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [toolsets, setToolsets] = useState<ToolsetInfo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [syncPlan, setSyncPlan] = useState<SyncApplySkillsResponse | null>(null);
+  const [syncPreviewLoading, setSyncPreviewLoading] = useState(false);
+  const [syncApplying, setSyncApplying] = useState(false);
   const [search, setSearch] = useState("");
   const [view, setView] = useState<"skills" | "toolsets">("skills");
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
@@ -109,6 +113,45 @@ export default function SkillsPage() {
       .catch(() => showToast(t.common.loading, "error"))
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    setSyncPreviewLoading(true);
+    api
+      .applySyncSkills(true)
+      .then(setSyncPlan)
+      .catch((e) => showToast(`Failed to load sync plan: ${e}`, "error"))
+      .finally(() => setSyncPreviewLoading(false));
+  }, [showToast]);
+
+  const loadSyncPlan = async () => {
+    setSyncPreviewLoading(true);
+    try {
+      const result = await api.applySyncSkills(true);
+      setSyncPlan(result);
+    } catch (e) {
+      showToast(`Failed to load sync plan: ${e}`, "error");
+    } finally {
+      setSyncPreviewLoading(false);
+    }
+  };
+
+  const applySyncPlan = async () => {
+    setSyncApplying(true);
+    try {
+      const result = await api.applySyncSkills(false);
+      setSyncPlan(result);
+      const refreshedSkills = await api.getSkills();
+      setSkills(refreshedSkills);
+      showToast(
+        `Applied ${result.applied.length} synced skill change${result.applied.length === 1 ? "" : "s"}`,
+        "success",
+      );
+    } catch (e) {
+      showToast(`Failed to apply synced skills: ${e}`, "error");
+    } finally {
+      setSyncApplying(false);
+    }
+  };
 
   /* ---- Toggle skill ---- */
   const handleToggleSkill = async (skill: SkillInfo) => {
@@ -252,6 +295,111 @@ export default function SkillsPage() {
   return (
     <div className="flex flex-col gap-4">
       <Toast toast={toast} />
+
+      <Card>
+        <CardHeader className="py-3 px-4">
+          <div className="flex items-center justify-between gap-3">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <Globe className="h-4 w-4" />
+              Synced Skills
+            </CardTitle>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={loadSyncPlan}
+                disabled={syncPreviewLoading}
+                className="gap-1.5"
+              >
+                {syncPreviewLoading ? "Loading…" : "Preview plan"}
+              </Button>
+              <Button
+                size="sm"
+                onClick={applySyncPlan}
+                disabled={syncApplying}
+                className="gap-1.5"
+              >
+                {syncApplying ? "Applying…" : "Apply now"}
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="px-4 pb-4">
+          {!syncPlan ? (
+            <p className="text-sm text-muted-foreground">
+              Preview the latest cloud-synced skill plan before applying it locally.
+            </p>
+          ) : (
+            <div className="grid gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="secondary" className="text-[10px]">
+                  {syncPlan.planned.length} planned
+                </Badge>
+                <Badge variant="outline" className="text-[10px]">
+                  {syncPlan.applied.length} applied
+                </Badge>
+                {syncPlan.failed.length > 0 && (
+                  <Badge variant="outline" className="text-[10px]">
+                    {syncPlan.failed.length} failed
+                  </Badge>
+                )}
+                {syncPlan.planned.length > 0 && (
+                  <Badge variant="outline" className="text-[10px]">
+                    action recommended
+                  </Badge>
+                )}
+              </div>
+              <div className="grid gap-1 text-xs text-muted-foreground sm:grid-cols-2">
+                <div>
+                  <span className="text-foreground">Updated:</span>{" "}
+                  {syncPlan.updated_at || "—"}
+                </div>
+                <div>
+                  <span className="text-foreground">Source:</span>{" "}
+                  {syncPlan.source || "—"}
+                </div>
+              </div>
+              {syncPlan.planned.length > 0 && (
+                <div className="px-3 py-2 text-xs text-foreground bg-muted/40">
+                  {syncPlan.planned.length} synced skill change
+                  {syncPlan.planned.length === 1 ? "" : "s"} are ready to apply locally.
+                  Review the plan below, then use{" "}
+                  <span className="font-medium">Apply now</span>.
+                </div>
+              )}
+              {syncPlan.planned.length > 0 ? (
+                <div className="grid gap-1.5">
+                  {syncPlan.planned.slice(0, 6).map((item) => (
+                    <div
+                      key={`${item.action}:${item.name}`}
+                      className="flex items-center justify-between gap-3 px-3 py-2 bg-muted/30"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-mono-ui">{item.name}</div>
+                        <div className="text-xs text-muted-foreground truncate">
+                          {item.identifier}
+                        </div>
+                      </div>
+                      <Badge variant="outline" className="text-[10px] shrink-0">
+                        {item.action}
+                      </Badge>
+                    </div>
+                  ))}
+                  {syncPlan.planned.length > 6 && (
+                    <p className="text-xs text-muted-foreground">
+                      +{syncPlan.planned.length - 6} more planned change(s)
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  No synced skill changes are waiting to be applied.
+                </p>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* ═══════════════ Filter panel + Content ═══════════════ */}
       <div className="flex flex-col sm:flex-row sm:items-start gap-4">

@@ -66,9 +66,10 @@ import { PluginPage, PluginSlot, usePlugins } from "@/plugins";
 import type { PluginManifest } from "@/plugins";
 import { useTheme } from "@/themes";
 import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
+import { isDesktopRuntime } from "@/lib/desktop";
 
 function RootRedirect() {
-  return <Navigate to="/sessions" replace />;
+  return <Navigate to={isDesktopRuntime() ? "/chat" : "/sessions"} replace />;
 }
 
 const CHAT_NAV_ITEM: NavItem = {
@@ -248,19 +249,44 @@ export default function App() {
   const normalizedPath = pathname.replace(/\/$/, "") || "/";
   const isChatRoute = normalizedPath === "/chat";
   const embeddedChat = isDashboardEmbeddedChatEnabled();
+  const desktopRuntime = isDesktopRuntime();
 
-  const builtinRoutes = useMemo(
-    () => ({
-      ...BUILTIN_ROUTES_CORE,
-      ...(embeddedChat ? { "/chat": ChatPage } : {}),
-    }),
-    [embeddedChat],
+  const builtinRoutes = useMemo<Record<string, ComponentType>>(
+    () => {
+      if (desktopRuntime) {
+        return {
+          "/": RootRedirect,
+          "/chat": ChatPage,
+          "/sessions": SessionsPage,
+          "/logs": LogsPage,
+          "/cron": CronPage,
+          "/skills": SkillsPage,
+          "/config": ConfigPage,
+          "/docs": DocsPage,
+        };
+      }
+
+      const routes: Record<string, ComponentType> = {
+        ...BUILTIN_ROUTES_CORE,
+      };
+      if (embeddedChat) {
+        routes["/chat"] = ChatPage;
+      }
+      return routes;
+    },
+    [desktopRuntime, embeddedChat],
   );
 
   const builtinNav = useMemo(
     () =>
-      embeddedChat ? [CHAT_NAV_ITEM, ...BUILTIN_NAV_REST] : BUILTIN_NAV_REST,
-    [embeddedChat],
+      desktopRuntime
+        ? [CHAT_NAV_ITEM, ...BUILTIN_NAV_REST.filter((item) =>
+            ["/sessions", "/logs", "/cron", "/skills", "/config", "/docs"].includes(item.path),
+          )]
+        : embeddedChat
+          ? [CHAT_NAV_ITEM, ...BUILTIN_NAV_REST]
+          : BUILTIN_NAV_REST,
+    [desktopRuntime, embeddedChat],
   );
 
   const navItems = useMemo(
@@ -533,9 +559,33 @@ export default function App() {
 
 function SidebarSystemActions({ onNavigate }: { onNavigate: () => void }) {
   const { t } = useI18n();
+  const desktopRuntime = isDesktopRuntime();
   const navigate = useNavigate();
   const { activeAction, isBusy, isRunning, pendingAction, runAction } =
     useSystemActions();
+
+  if (desktopRuntime) {
+    return (
+      <div
+        className={cn(
+          "shrink-0 flex flex-col",
+          "border-t border-current/10",
+          "py-1",
+        )}
+      >
+        <span
+          className={cn(
+            "px-5 pt-0.5 pb-0.5",
+            "font-mondwest text-[0.6rem] tracking-[0.15em] uppercase opacity-30",
+          )}
+        >
+          {t.app.system}
+        </span>
+
+        <SidebarStatusStrip />
+      </div>
+    );
+  }
 
   const items: SystemActionItem[] = [
     {

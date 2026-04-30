@@ -7,41 +7,63 @@ without risk of circular imports.
 import os
 from pathlib import Path
 
+LEGACY_HERMES_DIRNAME = ".hermes"
+RSY_HOME_DIRNAME = ".rsy"
+
+
+def get_legacy_hermes_home() -> Path:
+    """Return the legacy on-disk Hermes home path under the OS home directory.
+
+    This ignores ``HERMES_HOME`` overrides on purpose so one-time migration
+    code can inspect the historical default install location directly.
+    """
+    return Path.home() / LEGACY_HERMES_DIRNAME
+
+
+def get_rsy_home() -> Path:
+    """Return the future desktop shell data directory under the OS home."""
+    return Path.home() / RSY_HOME_DIRNAME
+
+
+def get_legacy_hermes_backup_home() -> Path:
+    """Return the default backup path used during legacy-home migration."""
+    return Path.home() / f"{LEGACY_HERMES_DIRNAME}.bak"
+
 
 def get_hermes_home() -> Path:
-    """Return the Hermes home directory (default: ~/.hermes).
+    """Return the Hermes home directory (default: ~/.rsy).
 
-    Reads HERMES_HOME env var, falls back to ~/.hermes.
+    Reads HERMES_HOME env var, falls back to ~/.rsy.
     This is the single source of truth — all other copies should import this.
     """
     val = os.environ.get("HERMES_HOME", "").strip()
-    return Path(val) if val else Path.home() / ".hermes"
+    return Path(val) if val else get_rsy_home()
 
 
 def get_default_hermes_root() -> Path:
     """Return the root Hermes directory for profile-level operations.
 
-    In standard deployments this is ``~/.hermes``.
+    In standard deployments this is ``~/.rsy``.
 
     In Docker or custom deployments where ``HERMES_HOME`` points outside
-    ``~/.hermes`` (e.g. ``/opt/data``), returns ``HERMES_HOME`` directly
+    ``~/.rsy`` (e.g. ``/opt/data``), returns ``HERMES_HOME`` directly
     — that IS the root.
 
     In profile mode where ``HERMES_HOME`` is ``<root>/profiles/<name>``,
     returns ``<root>`` so that ``profile list`` can see all profiles.
-    Works both for standard (``~/.hermes/profiles/coder``) and Docker
+    Works both for standard (``~/.rsy/profiles/coder``) and Docker
     (``/opt/data/profiles/coder``) layouts.
 
     Import-safe — no dependencies beyond stdlib.
     """
-    native_home = Path.home() / ".hermes"
+    native_home = get_rsy_home()
     env_home = os.environ.get("HERMES_HOME", "")
     if not env_home:
         return native_home
     env_path = Path(env_home)
     try:
         env_path.resolve().relative_to(native_home.resolve())
-        # HERMES_HOME is under ~/.hermes (normal or profile mode)
+        # HERMES_HOME is under ~/.rsy (normal or profile mode)
         return native_home
     except ValueError:
         pass

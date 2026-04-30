@@ -1,6 +1,7 @@
-const BASE = "";
-
 import type { DashboardTheme } from "@/themes/types";
+import { getDesktopBackendInfo } from "@/lib/desktop";
+
+const BASE = "";
 
 // Ephemeral session token for protected endpoints.
 // Injected into index.html by the server — never fetched via API.
@@ -18,9 +19,49 @@ function setSessionHeader(headers: Headers, token: string): void {
   }
 }
 
+function normalizeStatusResponse(payload: StatusResponse | Record<string, unknown>): StatusResponse {
+  if ("active_sessions" in payload) {
+    return payload as StatusResponse;
+  }
+
+  return {
+    active_sessions:
+      typeof payload.session_count === "number" ? payload.session_count : 0,
+    config_path:
+      typeof payload.config_path === "string" ? payload.config_path : "",
+    config_version: 0,
+    env_path: typeof payload.env_path === "string" ? payload.env_path : "",
+    gateway_exit_reason: null,
+    gateway_health_url: null,
+    gateway_pid: null,
+    gateway_platforms: {},
+    gateway_running: false,
+    gateway_state: "stopped",
+    gateway_updated_at: null,
+    hermes_home:
+      typeof payload.hermes_home === "string" ? payload.hermes_home : "",
+    latest_config_version: 0,
+    release_date:
+      typeof payload.release_date === "string" ? payload.release_date : "",
+    version: typeof payload.version === "string" ? payload.version : "",
+  };
+}
+
 export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  // Inject the session token into all /api/ requests.
   const headers = new Headers(init?.headers);
+  const desktop = await getDesktopBackendInfo();
+  if (desktop) {
+    headers.set("Authorization", `Bearer ${desktop.token}`);
+    const desktopUrl = `${desktop.baseUrl}${url.replace(/^\/api/, "")}`;
+    const res = await fetch(desktopUrl, { ...init, headers });
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(`${res.status}: ${text}`);
+    }
+    return res.json();
+  }
+
+  // Inject the session token into all /api/ requests.
   const token = window.__HERMES_SESSION_TOKEN__;
   if (token) {
     setSessionHeader(headers, token);
@@ -44,7 +85,8 @@ async function getSessionToken(): Promise<string> {
 }
 
 export const api = {
-  getStatus: () => fetchJSON<StatusResponse>("/api/status"),
+  getStatus: async () =>
+    normalizeStatusResponse(await fetchJSON<StatusResponse | Record<string, unknown>>("/api/status")),
   getSessions: (limit = 20, offset = 0) =>
     fetchJSON<PaginatedSessions>(`/api/sessions?limit=${limit}&offset=${offset}`),
   getSessionMessages: (id: string) =>
@@ -67,6 +109,7 @@ export const api = {
   getDefaults: () => fetchJSON<Record<string, unknown>>("/api/config/defaults"),
   getSchema: () => fetchJSON<{ fields: Record<string, unknown>; category_order: string[] }>("/api/config/schema"),
   getModelInfo: () => fetchJSON<ModelInfoResponse>("/api/model/info"),
+  getSyncModels: () => fetchJSON<SyncModelsResponse>("/api/sync/models"),
   saveConfig: (config: Record<string, unknown>) =>
     fetchJSON<{ ok: boolean }>("/api/config", {
       method: "PUT",
@@ -123,12 +166,25 @@ export const api = {
     fetchJSON<{ ok: boolean }>(`/api/cron/jobs/${id}`, { method: "DELETE" }),
 
   // Skills & Toolsets
-  getSkills: () => fetchJSON<SkillInfo[]>("/api/skills"),
+  getSkills: async () => {
+    const payload = await fetchJSON<SkillInfo[] | { skills: SkillInfo[] }>("/api/skills");
+    return Array.isArray(payload) ? payload : payload.skills ?? [];
+  },
   toggleSkill: (name: string, enabled: boolean) =>
     fetchJSON<{ ok: boolean }>("/api/skills/toggle", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, enabled }),
+    }),
+  applySyncSkills: (dry_run = true) =>
+    fetchJSON<SyncApplySkillsResponse>("/api/sync/apply-skills", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry_run }),
+    }),
+  applySyncConfig: () =>
+    fetchJSON<SyncApplyConfigResponse>("/api/sync/apply-config", {
+      method: "POST",
     }),
   getToolsets: () => fetchJSON<ToolsetInfo[]>("/api/tools/toolsets"),
 
@@ -203,20 +259,42 @@ export const api = {
     ),
 
   // Dashboard plugins
-  getPlugins: () =>
-    fetchJSON<PluginManifestResponse[]>("/api/dashboard/plugins"),
-  rescanPlugins: () =>
-    fetchJSON<{ ok: boolean; count: number }>("/api/dashboard/plugins/rescan"),
+  getPlugins: async () => {
+    const desktop = await getDesktopBackendInfo();
+    if (desktop) return [];
+    return fetchJSON<PluginManifestResponse[]>("/api/dashboard/plugins");
+  },
+  rescanPlugins: async () => {
+    const desktop = await getDesktopBackendInfo();
+    if (desktop) return { ok: true, count: 0 };
+    return fetchJSON<{ ok: boolean; count: number }>("/api/dashboard/plugins/rescan");
+  },
 
   // Dashboard themes
-  getThemes: () =>
-    fetchJSON<DashboardThemesResponse>("/api/dashboard/themes"),
-  setTheme: (name: string) =>
-    fetchJSON<{ ok: boolean; theme: string }>("/api/dashboard/theme", {
+  getThemes: async () => {
+    const desktop = await getDesktopBackendInfo();
+    if (desktop) {
+      return {
+        active:
+          typeof window !== "undefined"
+            ? window.localStorage.getItem("hermes-dashboard-theme") ?? "default"
+            : "default",
+        themes: [],
+      };
+    }
+    return fetchJSON<DashboardThemesResponse>("/api/dashboard/themes");
+  },
+  setTheme: async (name: string) => {
+    const desktop = await getDesktopBackendInfo();
+    if (desktop) {
+      return { ok: true, theme: name };
+    }
+    return fetchJSON<{ ok: boolean; theme: string }>("/api/dashboard/theme", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
-    }),
+    });
+  },
 };
 
 export interface ActionResponse {
@@ -429,6 +507,63 @@ export interface ModelInfoResponse {
     max_output_tokens?: number;
     model_family?: string;
   };
+}
+
+export interface SyncModelSelection {
+  model: string;
+  provider: string;
+  base_url: string;
+  model_context_length: number;
+}
+
+export interface SyncModelsResponse {
+  ok: boolean;
+  models: string[];
+  remote_config: Record<string, unknown>;
+  effective_model: SyncModelSelection;
+  cache_paths: {
+    models: string;
+    config: string;
+  };
+  cache_state: {
+    models: {
+      updated_at: string;
+      source: string;
+    };
+    config: {
+      updated_at: string;
+      source: string;
+    };
+  };
+}
+
+export interface SyncSkillPlanItem {
+  name: string;
+  identifier: string;
+  action: "install" | "enable" | "disable" | "noop";
+  enabled: boolean;
+  error?: string;
+}
+
+export interface SyncApplySkillsResponse {
+  ok: boolean;
+  dry_run: boolean;
+  planned: SyncSkillPlanItem[];
+  applied: SyncSkillPlanItem[];
+  failed: SyncSkillPlanItem[];
+  source: string;
+  updated_at: string;
+  cache_path: string;
+}
+
+export interface SyncApplyConfigResponse {
+  ok: boolean;
+  applied: boolean;
+  applied_keys: string[];
+  remote_config: Record<string, unknown>;
+  config: Record<string, unknown>;
+  cache_path: string;
+  message?: string;
 }
 
 // ── OAuth provider types ────────────────────────────────────────────────

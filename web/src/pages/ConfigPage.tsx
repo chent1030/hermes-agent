@@ -27,8 +27,10 @@ import {
   Wrench,
   FileQuestion,
   Filter,
+  RefreshCw,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import type { SyncModelsResponse } from "@/lib/api";
 import { getNestedValue, setNestedValue } from "@/lib/nested";
 import { useToast } from "@/hooks/useToast";
 import { Toast } from "@/components/Toast";
@@ -73,6 +75,9 @@ function CategoryIcon({ category, className }: { category: string; className?: s
 
 export default function ConfigPage() {
   const [config, setConfig] = useState<Record<string, unknown> | null>(null);
+  const [syncModels, setSyncModels] = useState<SyncModelsResponse | null>(null);
+  const [syncModelsLoading, setSyncModelsLoading] = useState(true);
+  const [syncConfigApplying, setSyncConfigApplying] = useState(false);
   const [schema, setSchema] = useState<Record<string, Record<string, unknown>> | null>(null);
   const [categoryOrder, setCategoryOrder] = useState<string[]>([]);
   const [defaults, setDefaults] = useState<Record<string, unknown> | null>(null);
@@ -125,6 +130,11 @@ export default function ConfigPage() {
   useEffect(() => {
     api.getConfig().then(setConfig).catch(() => {});
     api
+      .getSyncModels()
+      .then(setSyncModels)
+      .catch(() => {})
+      .finally(() => setSyncModelsLoading(false));
+    api
       .getSchema()
       .then((resp) => {
         setSchema(resp.fields as Record<string, Record<string, unknown>>);
@@ -133,6 +143,43 @@ export default function ConfigPage() {
       .catch(() => {});
     api.getDefaults().then(setDefaults).catch(() => {});
   }, []);
+
+  const refreshSyncModels = async () => {
+    setSyncModelsLoading(true);
+    try {
+      const payload = await api.getSyncModels();
+      setSyncModels(payload);
+    } catch (e) {
+      showToast(`Failed to load synced models: ${e}`, "error");
+    } finally {
+      setSyncModelsLoading(false);
+    }
+  };
+
+  const applySyncConfig = async () => {
+    setSyncConfigApplying(true);
+    try {
+      const result = await api.applySyncConfig();
+      if (!result.ok || !result.applied) {
+        showToast(result.message ?? "No synced config was applied.", "error");
+        return;
+      }
+      const [nextConfig, nextSyncModels] = await Promise.all([
+        api.getConfig(),
+        api.getSyncModels(),
+      ]);
+      setConfig(nextConfig);
+      setSyncModels(nextSyncModels);
+      showToast(
+        `Applied synced config keys: ${result.applied_keys.join(", ") || "none"}`,
+        "success",
+      );
+    } catch (e) {
+      showToast(`Failed to apply synced config: ${e}`, "error");
+    } finally {
+      setSyncConfigApplying(false);
+    }
+  };
 
   // Set active category when categories load
   useEffect(() => {
@@ -172,6 +219,25 @@ export default function ConfigPage() {
     }
     return counts;
   }, [schema]);
+
+  const localModelName = useMemo(() => {
+    if (!config) return "";
+    const model = config.model;
+    if (typeof model === "string") return model;
+    if (model && typeof model === "object") {
+      const candidate = (model as Record<string, unknown>).default;
+      return typeof candidate === "string" ? candidate : "";
+    }
+    return "";
+  }, [config]);
+
+  const syncConfigReady = useMemo(() => {
+    if (!syncModels) return false;
+    if (!syncModels.remote_config || Object.keys(syncModels.remote_config).length === 0) {
+      return false;
+    }
+    return syncModels.effective_model.model !== "" && syncModels.effective_model.model !== localModelName;
+  }, [localModelName, syncModels]);
 
   /* ---- Search ---- */
   const isSearching = searchQuery.trim().length > 0;
@@ -369,6 +435,116 @@ export default function ConfigPage() {
           )}
         </div>
       </div>
+
+      <Card>
+        <CardHeader className="py-3 px-4">
+          <div className="flex items-center justify-between gap-3">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <Globe className="h-4 w-4" />
+              Cloud Model Cache
+            </CardTitle>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={applySyncConfig}
+                disabled={syncConfigApplying}
+                className="gap-1.5"
+              >
+                {syncConfigApplying ? "Applying…" : "Apply cached config"}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={refreshSyncModels}
+                disabled={syncModelsLoading}
+                className="gap-1.5"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncModelsLoading ? "animate-spin" : ""}`} />
+                Refresh
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="px-4 pb-4">
+          {syncModelsLoading ? (
+            <div className="flex items-center justify-center py-8">
+              <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+            </div>
+          ) : !syncModels ? (
+            <p className="text-sm text-muted-foreground">
+              Synced model metadata is not available yet.
+            </p>
+          ) : (
+            <div className="grid gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="secondary" className="text-[10px]">
+                  {syncModels.models.length} cached model{syncModels.models.length === 1 ? "" : "s"}
+                </Badge>
+                <Badge variant="outline" className="text-[10px]">
+                  effective: {syncModels.effective_model.model || "—"}
+                </Badge>
+                {syncConfigReady && (
+                  <Badge variant="outline" className="text-[10px]">
+                    ready to apply
+                  </Badge>
+                )}
+                {syncModels.effective_model.provider && (
+                  <Badge variant="outline" className="text-[10px]">
+                    provider: {syncModels.effective_model.provider}
+                  </Badge>
+                )}
+              </div>
+
+              <div className="grid gap-1 text-xs text-muted-foreground sm:grid-cols-2">
+                <div>
+                  <span className="text-foreground">Updated:</span>{" "}
+                  {syncModels.cache_state.models.updated_at || "—"}
+                </div>
+                <div>
+                  <span className="text-foreground">Source:</span>{" "}
+                  {syncModels.cache_state.models.source || "—"}
+                </div>
+              </div>
+
+              {syncConfigReady && (
+                <div className="px-3 py-2 text-xs text-foreground bg-muted/40">
+                  A synced cloud config is ready. Applying it will update the local
+                  model selection from{" "}
+                  <span className="font-medium">{localModelName || "—"}</span> to{" "}
+                  <span className="font-medium">
+                    {syncModels.effective_model.model}
+                  </span>{" "}
+                  and refresh this page's editable config.
+                </div>
+              )}
+
+              {syncModels.models.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {syncModels.models.slice(0, 8).map((model) => (
+                    <Badge
+                      key={model}
+                      variant="secondary"
+                      className="text-[10px] font-mono"
+                    >
+                      {model}
+                    </Badge>
+                  ))}
+                  {syncModels.models.length > 8 && (
+                    <Badge variant="outline" className="text-[10px]">
+                      +{syncModels.models.length - 8} more
+                    </Badge>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  No synced models cached yet.
+                </p>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* ═══════════════ YAML Mode ═══════════════ */}
       {yamlMode ? (

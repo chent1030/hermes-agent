@@ -24,14 +24,20 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Typography } from "@nous-research/ui";
 import { cn } from "@/lib/utils";
-import { Copy, PanelRight, X } from "lucide-react";
+import { ArrowUp, Bot, Copy, Loader2, PanelRight, Sparkles, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 
 import { ChatSidebar } from "@/components/ChatSidebar";
+import { Markdown } from "@/components/Markdown";
+import { ToolCall, type ToolEntry } from "@/components/ToolCall";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { useI18n } from "@/i18n";
+import { api, type SessionMessage } from "@/lib/api";
+import { getDesktopBackendInfo, isDesktopRuntime } from "@/lib/desktop";
 
 function buildWsUrl(
   token: string,
@@ -67,6 +73,612 @@ const TERMINAL_THEME = {
   selectionBackground: "#f0e6d244",
 };
 
+type DesktopTranscriptEntry =
+  | {
+      kind: "message";
+      id: string;
+      role: "user" | "assistant" | "reasoning" | "error" | "system" | "tool";
+      content: string;
+      streaming?: boolean;
+    }
+  | ToolEntry;
+
+function desktopLocalWsUrl(baseUrl: string, token: string): string {
+  const url = new URL(baseUrl);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = "/chat";
+  url.search = new URLSearchParams({ token }).toString();
+  return url.toString();
+}
+
+function formatToolContext(args?: Record<string, unknown>): string {
+  if (!args || Object.keys(args).length === 0) return "";
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return "";
+  }
+}
+
+function summarizeToolResult(result?: string): string {
+  if (!result) return "";
+  try {
+    return JSON.stringify(JSON.parse(result), null, 2);
+  } catch {
+    return result;
+  }
+}
+
+function generateDesktopSessionId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `desktop-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function buildHistoryEntries(messages: SessionMessage[]): DesktopTranscriptEntry[] {
+  const entries: DesktopTranscriptEntry[] = [];
+
+  for (const message of messages) {
+    if (message.tool_calls?.length) {
+      for (const toolCall of message.tool_calls) {
+        entries.push({
+          kind: "tool",
+          id: `history-tool-${toolCall.id}`,
+          tool_id: toolCall.id,
+          name: toolCall.function.name,
+          context: toolCall.function.arguments,
+          status: "done",
+          startedAt: message.timestamp ? message.timestamp * 1000 : Date.now(),
+        });
+      }
+    }
+
+    const content =
+      message.content ??
+      (message.role === "tool" && message.tool_name
+        ? `${message.tool_name}\n${message.tool_call_id ? `call: ${message.tool_call_id}\n` : ""}`
+        : "");
+    if (!content) continue;
+
+    const role =
+      message.role === "user" ||
+      message.role === "assistant" ||
+      message.role === "system" ||
+      message.role === "tool"
+        ? message.role
+        : "assistant";
+    entries.push({
+      kind: "message",
+      id: `${role}-${message.timestamp ?? Date.now()}-${entries.length}`,
+      role,
+      content,
+    });
+  }
+
+  return entries;
+}
+
+function DesktopLocalChatPage() {
+  const { setEnd } = usePageHeader();
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const [searchParams] = useSearchParams();
+  const resumeSessionId = searchParams.get("resume");
+  const [backendBaseUrl, setBackendBaseUrl] = useState<string>("");
+  const [backendPort, setBackendPort] = useState<number>(0);
+  const [backendToken, setBackendToken] = useState<string>("");
+  const [sessionId, setSessionId] = useState<string>(() => resumeSessionId || generateDesktopSessionId());
+  const [input, setInput] = useState("");
+  const [running, setRunning] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [banner, setBanner] = useState<string | null>(null);
+  const [entries, setEntries] = useState<DesktopTranscriptEntry[]>([]);
+  const [turnCount, setTurnCount] = useState(0);
+
+  useEffect(() => {
+    setEnd(null);
+    return () => setEnd(null);
+  }, [setEnd]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getDesktopBackendInfo()
+      .then((info) => {
+        if (cancelled || !info) return;
+        setBackendBaseUrl(info.baseUrl);
+        setBackendPort(info.port);
+        setBackendToken(info.token);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setBanner(`桌面后端信息读取失败：${String(error)}`);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    transcriptRef.current?.scrollTo({
+      top: transcriptRef.current.scrollHeight,
+      behavior: "smooth",
+    });
+  }, [entries, running]);
+
+  useEffect(() => {
+    return () => {
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    wsRef.current?.close();
+    wsRef.current = null;
+    setBanner(null);
+    setEntries([]);
+    setTurnCount(0);
+    setSessionId(resumeSessionId || generateDesktopSessionId());
+  }, [resumeSessionId]);
+
+  useEffect(() => {
+    if (!resumeSessionId || !backendBaseUrl || !backendToken) return;
+
+    let cancelled = false;
+    setHistoryLoading(true);
+    api
+      .getSessionMessages(resumeSessionId)
+      .then((response) => {
+        if (cancelled) return;
+        setSessionId(response.session_id || resumeSessionId);
+        setEntries(buildHistoryEntries(response.messages));
+        setTurnCount(response.messages.filter((message) => message.role === "user").length);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setBanner(`桌面会话恢复失败：${String(error)}`);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setHistoryLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [backendBaseUrl, backendToken, resumeSessionId]);
+
+  const sendMessage = useCallback(() => {
+    const message = input.trim();
+    if (!message || !backendBaseUrl || !backendToken || running || historyLoading) return;
+
+    const assistantId =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `assistant-${Date.now()}`;
+    const reasoningId =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `reasoning-${Date.now()}`;
+
+    setBanner(null);
+    setRunning(true);
+    setTurnCount((count) => count + 1);
+    setEntries((prev) => [
+      ...prev,
+      {
+        kind: "message",
+        id:
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `user-${Date.now()}`,
+        role: "user",
+        content: message,
+      },
+    ]);
+    setInput("");
+
+    const ws = new WebSocket(desktopLocalWsUrl(backendBaseUrl, backendToken));
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ message, session_id: sessionId }));
+    };
+
+    ws.onmessage = (event) => {
+      const payload = JSON.parse(String(event.data)) as Record<string, unknown>;
+      const eventType = String(payload.type || "");
+
+      if (eventType === "reasoning") {
+        const content = String(payload.content || "");
+        setEntries((prev) => {
+          const index = prev.findIndex((entry) => entry.kind === "message" && entry.id === reasoningId);
+          if (index === -1) {
+            return [
+              ...prev,
+              {
+                kind: "message",
+                id: reasoningId,
+                role: "reasoning",
+                content,
+                streaming: true,
+              },
+            ];
+          }
+          const next = [...prev];
+          const current = next[index];
+          if (current.kind === "message") {
+            next[index] = {
+              ...current,
+              content: current.content + content,
+              streaming: true,
+            };
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (eventType === "delta") {
+        const content = String(payload.content || "");
+        setEntries((prev) => {
+          const index = prev.findIndex((entry) => entry.kind === "message" && entry.id === assistantId);
+          if (index === -1) {
+            return [
+              ...prev,
+              {
+                kind: "message",
+                id: assistantId,
+                role: "assistant",
+                content,
+                streaming: true,
+              },
+            ];
+          }
+          const next = [...prev];
+          const current = next[index];
+          if (current.kind === "message") {
+            next[index] = {
+              ...current,
+              content: current.content + content,
+              streaming: true,
+            };
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (eventType === "tool.started") {
+        const toolCallId = String(payload.tool_call_id || "");
+        const name = String(payload.name || "");
+        const args =
+          payload.arguments && typeof payload.arguments === "object"
+            ? (payload.arguments as Record<string, unknown>)
+            : {};
+        setEntries((prev) => [
+          ...prev,
+          {
+            kind: "tool",
+            id: `tool-${toolCallId}`,
+            tool_id: toolCallId,
+            name,
+            context: formatToolContext(args),
+            status: "running",
+            startedAt: Date.now(),
+          },
+        ]);
+        return;
+      }
+
+      if (eventType === "tool.completed") {
+        const toolCallId = String(payload.tool_call_id || "");
+        const result = typeof payload.result === "string" ? payload.result : "";
+        setEntries((prev) =>
+          prev.map((entry) =>
+            entry.kind === "tool" && entry.tool_id === toolCallId
+              ? {
+                  ...entry,
+                  status: "done",
+                  summary: summarizeToolResult(result),
+                  completedAt: Date.now(),
+                }
+              : entry,
+          ),
+        );
+        return;
+      }
+
+      if (eventType.startsWith("tool.")) {
+        const name = String(payload.name || "");
+        const preview = typeof payload.preview === "string" ? payload.preview : "";
+        setEntries((prev) =>
+          prev.map((entry) =>
+            entry.kind === "tool" && entry.status === "running" && entry.name === name
+              ? {
+                  ...entry,
+                  preview: preview || entry.preview,
+                }
+              : entry,
+          ),
+        );
+        return;
+      }
+
+      if (eventType === "final") {
+        const content = String(payload.content || "");
+        setEntries((prev) => {
+          const withoutStreaming = prev.map((entry) =>
+            entry.kind === "message" && (entry.id === assistantId || entry.id === reasoningId)
+              ? { ...entry, streaming: false }
+              : entry,
+          );
+          const index = withoutStreaming.findIndex(
+            (entry) => entry.kind === "message" && entry.id === assistantId,
+          );
+          if (index === -1) {
+            return [
+              ...withoutStreaming,
+              {
+                kind: "message",
+                id: assistantId,
+                role: "assistant",
+                content,
+              },
+            ];
+          }
+          const next = [...withoutStreaming];
+          const current = next[index];
+          if (current.kind === "message") {
+            next[index] = { ...current, content, streaming: false };
+          }
+          return next;
+        });
+        setRunning(false);
+        ws.close();
+        return;
+      }
+
+      if (eventType === "error") {
+        const content = String(payload.content || "Unknown desktop chat error");
+        setBanner(content);
+        setEntries((prev) => [
+          ...prev,
+          {
+            kind: "message",
+            id: `error-${Date.now()}`,
+            role: "error",
+            content,
+          },
+        ]);
+        setRunning(false);
+        ws.close();
+      }
+    };
+
+    ws.onclose = () => {
+      setRunning(false);
+      wsRef.current = null;
+      setEntries((prev) =>
+        prev.map((entry) =>
+          entry.kind === "message" && entry.streaming
+            ? { ...entry, streaming: false }
+            : entry.kind === "tool" && entry.status === "running"
+              ? { ...entry, status: "error", error: "Tool run interrupted", completedAt: Date.now() }
+              : entry,
+        ),
+      );
+    };
+
+    ws.onerror = () => {
+      setBanner("桌面聊天连接失败，请确认本地后端已启动。");
+    };
+  }, [backendBaseUrl, backendToken, historyLoading, input, running, sessionId]);
+
+  const canSend =
+    !!input.trim() &&
+    !!backendBaseUrl &&
+    !!backendToken &&
+    !running &&
+    !historyLoading;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 normal-case">
+      {banner && (
+        <div className="rounded-md border border-destructive/40 bg-destructive/8 px-3 py-2 text-xs text-destructive">
+          {banner}
+        </div>
+      )}
+
+      <div className="grid min-h-0 flex-1 gap-3 xl:grid-cols-[minmax(0,1fr)_320px]">
+        <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-background/60">
+          <div className="flex items-center justify-between gap-3 border-b border-border/70 px-4 py-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-primary" />
+                <h2 className="font-mondwest text-sm tracking-[0.08em] uppercase">
+                  Desktop Chat
+                </h2>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {resumeSessionId
+                  ? "已切换到桌面会话恢复模式，继续在本地会话上追问。"
+                  : "直接通过本地 `local_api` 流式对话，不再依赖 dashboard PTY。"}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Badge variant="outline" className="font-mono text-[0.65rem]">
+                {backendPort ? `127.0.0.1:${backendPort}` : "booting"}
+              </Badge>
+              {running && <Loader2 className="h-4 w-4 animate-spin text-primary" />}
+            </div>
+          </div>
+
+          <div
+            ref={transcriptRef}
+            className="flex-1 space-y-3 overflow-y-auto bg-[radial-gradient(circle_at_top_left,rgba(255,255,255,0.05),transparent_32%),linear-gradient(180deg,rgba(255,255,255,0.02),transparent_28%)] px-4 py-4"
+          >
+            {entries.length === 0 && (
+              <div className="rounded-xl border border-dashed border-border/70 bg-muted/15 p-6 text-sm text-muted-foreground">
+                <div className="mb-2 flex items-center gap-2 text-foreground">
+                  <Bot className="h-4 w-4 text-primary" />
+                  <span className="font-mondwest uppercase tracking-[0.08em]">Ready</span>
+                </div>
+                <p>
+                  {historyLoading
+                    ? "正在加载已保存的桌面对话记录..."
+                    : "现在已经是桌面直连模式。你发出的消息会直接走本机后端，再由本地 Hermes Agent 调用你配置好的模型。"}
+                </p>
+              </div>
+            )}
+
+            {entries.map((entry) =>
+              entry.kind === "tool" ? (
+                <ToolCall key={entry.id} tool={entry} />
+              ) : (
+                <div
+                  key={entry.id}
+                  className={cn(
+                    "max-w-[92%] rounded-2xl border px-4 py-3 shadow-sm",
+                    entry.role === "user" &&
+                      "ml-auto border-primary/30 bg-primary/[0.07]",
+                    entry.role === "assistant" &&
+                      "mr-auto border-border bg-card/80",
+                    entry.role === "reasoning" &&
+                      "mr-auto border-amber-400/25 bg-amber-400/[0.06]",
+                    entry.role === "system" &&
+                      "mr-auto border-sky-400/25 bg-sky-400/[0.06]",
+                    entry.role === "tool" &&
+                      "mr-auto border-warning/25 bg-warning/[0.06]",
+                    entry.role === "error" &&
+                      "mr-auto border-destructive/40 bg-destructive/[0.08]",
+                  )}
+                >
+                  <div className="mb-2 flex items-center gap-2 text-[0.65rem] uppercase tracking-[0.14em] text-muted-foreground">
+                    <span>
+                      {entry.role === "user"
+                        ? "You"
+                        : entry.role === "assistant"
+                          ? "Hermes"
+                          : entry.role === "reasoning"
+                            ? "Reasoning"
+                            : entry.role === "system"
+                              ? "System"
+                              : entry.role === "tool"
+                                ? "Tool"
+                            : "Error"}
+                    </span>
+                  </div>
+                  <Markdown content={entry.content} streaming={!!entry.streaming} />
+                </div>
+              ),
+            )}
+          </div>
+
+          <div className="border-t border-border/70 bg-background/80 p-3">
+            <div className="rounded-2xl border border-border/70 bg-background px-3 py-3 shadow-sm">
+              <textarea
+                value={input}
+                onChange={(event) => setInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendMessage();
+                  }
+                }}
+                placeholder="给 Hermes 发送一条消息。按 Enter 发送，Shift+Enter 换行。"
+                className="min-h-28 w-full resize-none border-0 bg-transparent text-sm leading-6 outline-none placeholder:text-muted-foreground"
+              />
+
+              <div className="mt-3 flex items-center justify-between gap-3">
+                <div className="text-xs text-muted-foreground">
+                  {historyLoading
+                    ? "正在恢复会话历史..."
+                    : running
+                    ? "正在通过本地后端流式响应..."
+                    : "桌面模式下会自动附带 localhost token 与本地端口。"}
+                </div>
+
+                <Button
+                  type="button"
+                  onClick={sendMessage}
+                  disabled={!canSend}
+                  className="rounded-full px-4"
+                >
+                  {running ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4" />
+                  )}
+                  Send
+                </Button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <aside className="flex min-h-0 flex-col gap-3">
+          <div className="rounded-xl border border-border/70 bg-card/70 p-4">
+            <div className="mb-3 flex items-center gap-2">
+              <Bot className="h-4 w-4 text-primary" />
+              <h3 className="font-mondwest text-xs uppercase tracking-[0.12em]">
+                Runtime
+              </h3>
+            </div>
+            <div className="space-y-3 text-sm">
+              <div>
+                <div className="text-[0.65rem] uppercase tracking-[0.12em] text-muted-foreground">
+                  Backend
+                </div>
+                <div className="mt-1 font-mono text-xs text-foreground/90">
+                  {backendBaseUrl || "loading..."}
+                </div>
+              </div>
+              <div>
+                <div className="text-[0.65rem] uppercase tracking-[0.12em] text-muted-foreground">
+                  Session
+                </div>
+                <div className="mt-1 text-foreground/90">
+                  {turnCount} turn{turnCount === 1 ? "" : "s"} in this window
+                </div>
+              </div>
+              <div>
+                <div className="text-[0.65rem] uppercase tracking-[0.12em] text-muted-foreground">
+                  Session ID
+                </div>
+                <div className="mt-1 break-all font-mono text-[0.7rem] text-foreground/90">
+                  {sessionId}
+                </div>
+              </div>
+              <div>
+                <div className="text-[0.65rem] uppercase tracking-[0.12em] text-muted-foreground">
+                  Mode
+                </div>
+                <div className="mt-1 text-foreground/90">
+                  Electron renderer → localhost API → Hermes core
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-border/70 bg-muted/15 p-4 text-sm text-muted-foreground">
+            <div className="mb-2 font-mondwest text-xs uppercase tracking-[0.12em] text-foreground">
+              Notes
+            </div>
+            <p>
+              这里不再嵌入 terminal PTY，而是直接消费 `local_api` 的
+              `reasoning`、`delta`、`tool.started`、`tool.completed` 事件流。
+            </p>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
 /**
  * CSS width for xterm font tiers.
  *
@@ -100,7 +712,7 @@ function terminalLineHeightForWidth(layoutWidthPx: number): number {
   return layoutWidthPx < 1024 ? 1.02 : 1.15;
 }
 
-export default function ChatPage() {
+function DashboardChatPage() {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -734,6 +1346,13 @@ export default function ChatPage() {
       </div>
     </div>
   );
+}
+
+export default function ChatPage() {
+  if (isDesktopRuntime()) {
+    return <DesktopLocalChatPage />;
+  }
+  return <DashboardChatPage />;
 }
 
 declare global {

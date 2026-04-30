@@ -631,6 +631,132 @@ class TestNewEndpoints:
             },
         ]
 
+    def test_sync_models(self, monkeypatch):
+        import local_api.app as local_api_app
+
+        monkeypatch.setattr(
+            local_api_app,
+            "_get_sync_models",
+            lambda: {
+                "ok": True,
+                "models": ["gpt-5.4", "gpt-5.5"],
+                "effective_model": {
+                    "model": "gpt-5.5",
+                    "provider": "openai",
+                    "base_url": "",
+                    "model_context_length": 256000,
+                },
+            },
+        )
+
+        resp = self.client.get("/api/sync/models")
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "models": ["gpt-5.4", "gpt-5.5"],
+            "effective_model": {
+                "model": "gpt-5.5",
+                "provider": "openai",
+                "base_url": "",
+                "model_context_length": 256000,
+            },
+        }
+
+    def test_sync_apply_skills(self, monkeypatch):
+        import local_api.app as local_api_app
+
+        calls = {}
+
+        def _fake_apply(payload):
+            calls["payload"] = payload
+            return {
+                "ok": True,
+                "dry_run": False,
+                "planned": [
+                    {
+                        "name": "writing-plans",
+                        "identifier": "official/productivity/writing-plans",
+                        "action": "install",
+                        "enabled": True,
+                    }
+                ],
+                "applied": [
+                    {
+                        "name": "writing-plans",
+                        "identifier": "official/productivity/writing-plans",
+                        "action": "install",
+                        "enabled": True,
+                    }
+                ],
+                "failed": [],
+            }
+
+        monkeypatch.setattr(local_api_app, "_apply_sync_skills", _fake_apply)
+
+        resp = self.client.post("/api/sync/apply-skills", json={"dry_run": False})
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "dry_run": False,
+            "planned": [
+                {
+                    "name": "writing-plans",
+                    "identifier": "official/productivity/writing-plans",
+                    "action": "install",
+                    "enabled": True,
+                }
+            ],
+            "applied": [
+                {
+                    "name": "writing-plans",
+                    "identifier": "official/productivity/writing-plans",
+                    "action": "install",
+                    "enabled": True,
+                }
+            ],
+            "failed": [],
+        }
+        assert calls["payload"] == {"dry_run": False}
+
+    def test_sync_apply_config(self, monkeypatch):
+        import local_api.app as local_api_app
+
+        calls = {"count": 0}
+
+        def _fake_apply():
+            calls["count"] += 1
+            return {
+                "ok": True,
+                "applied": True,
+                "applied_keys": ["model"],
+                "config": {
+                    "model": {
+                        "default": "gpt-5.5",
+                        "provider": "openai",
+                    }
+                },
+            }
+
+        monkeypatch.setattr(local_api_app, "_apply_sync_config", _fake_apply)
+
+        resp = self.client.post("/api/sync/apply-config")
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "applied": True,
+            "applied_keys": ["model"],
+            "config": {
+                "model": {
+                    "default": "gpt-5.5",
+                    "provider": "openai",
+                }
+            },
+        }
+        assert calls["count"] == 1
+
     def test_toolsets_list(self):
         resp = self.client.get("/api/tools/toolsets")
         assert resp.status_code == 200
@@ -1703,6 +1829,9 @@ class TestPtyWebSocket:
         from starlette.testclient import TestClient
 
         import hermes_cli.web_server as ws
+
+        if not ws.PtyBridge.is_available():
+            pytest.skip("ptyprocess is not installed in this environment")
 
         # Avoid exec'ing the actual TUI in tests: every test below installs
         # its own fake argv via ``ws._resolve_chat_argv``.

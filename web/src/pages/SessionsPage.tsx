@@ -47,6 +47,7 @@ import { useToast } from "@/hooks/useToast";
 import { useI18n } from "@/i18n";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
+import { isDesktopRuntime } from "@/lib/desktop";
 
 const SOURCE_CONFIG: Record<string, { icon: typeof Terminal; color: string }> =
   {
@@ -427,7 +428,7 @@ export default function SessionsPage() {
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
   const { activeAction, actionStatus, dismissLog } = useSystemActions();
-  const resumeInChatEnabled = isDashboardEmbeddedChatEnabled();
+  const resumeInChatEnabled = isDashboardEmbeddedChatEnabled() || isDesktopRuntime();
 
   useLayoutEffect(() => {
     if (loading) {

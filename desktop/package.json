@@ -1,0 +1,15 @@
+{
+  "name": "hermes-desktop-shell",
+  "private": true,
+  "version": "0.0.0",
+  "main": "main.js",
+  "config": {
+    "electron_mirror": "https://npmmirror.com/mirrors/electron/"
+  },
+  "scripts": {
+    "dev": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}
