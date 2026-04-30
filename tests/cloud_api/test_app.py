@@ -32,3 +32,10 @@ def test_create_cloud_api_app_has_health_route(tmp_path):
 
     route_paths = {route.path for route in app.routes}
     assert "/health" in route_paths
+
+
+def test_health_route_uses_database_session(cloud_client):
+    response = cloud_client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "service": "hermes-cloud-api"}
