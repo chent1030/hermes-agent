@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, EmailStr, Field
+
+
+class RegisterRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8)
+    display_name: str
+    organization_name: str
+    organization_slug: str
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class InviteMemberRequest(BaseModel):
+    email: EmailStr
+    display_name: str
+    role: Literal["owner", "member"] = "member"
+
+
+class UserOut(BaseModel):
+    id: str
+    email: str
+    display_name: str
+
+
+class OrganizationOut(BaseModel):
+    id: str
+    name: str
+    slug: str
+
+
+class MembershipOut(BaseModel):
+    role: str
+
+
+class AuthResponse(BaseModel):
+    user: UserOut
+    organization: OrganizationOut
+    membership: MembershipOut
+    access_token: str
+    refresh_token: str
+
+
+class MembersResponse(BaseModel):
+    members: list[dict[str, Any]]

@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from cloud_api.config import CloudAPISettings
 from cloud_api.database import create_session_factory
+from cloud_api.routers import auth, tenants
 
 
 def create_cloud_api_app(
@@ -19,6 +20,8 @@ def create_cloud_api_app(
         engine, session_factory = create_session_factory(resolved_settings.database_url)
         app.state.engine = engine
     app.state.session_factory = session_factory
+    app.include_router(auth.router)
+    app.include_router(tenants.router)
 
     @app.get("/health")
     def health() -> dict[str, str]:
