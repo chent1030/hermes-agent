@@ -1,0 +1,4 @@
+.next/
+out/
+tsconfig.tsbuildinfo
+*.tsbuildinfo
